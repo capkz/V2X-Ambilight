@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace V2XAmbilight;
@@ -35,6 +36,7 @@ public sealed class TrayApp : ApplicationContext
 
     private readonly NotifyIcon _tray;
     private readonly System.Windows.Forms.Timer _timer;
+    private readonly DisplayPowerNotifier _displayPower;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _monitorMenu;
     private readonly ToolStripMenuItem _stripMenu;
@@ -120,6 +122,10 @@ public sealed class TrayApp : ApplicationContext
         // Pause capture when session is locked / screensaver active, resume on unlock
         Microsoft.Win32.SystemEvents.SessionSwitch  += OnSessionSwitch;
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        // Pause capture when the monitor is powered off (e.g. physical power button) —
+        // SessionSwitch / PowerModeChanged don't fire for display-only power transitions.
+        _displayPower = new DisplayPowerNotifier(OnDisplayPowerStateChanged);
 
         // Start device connection loop in background
         _ = ConnectLoopAsync(_cts.Token);
@@ -891,6 +897,24 @@ public sealed class TrayApp : ApplicationContext
         }
     }
 
+    private void OnDisplayPowerStateChanged(int state)
+    {
+        // 0 = off, 1 = on, 2 = dimmed. Runs on the UI thread (WM_POWERBROADCAST recipient).
+        if (state == 0)
+        {
+            if (!_timer.Enabled) return;
+            _timer.Stop();
+            try { _device.SetColors(new byte[21]); } catch { }
+            _log.Append("Display powered off — capture paused.");
+        }
+        else if (state == 1)
+        {
+            if (!_settings.Enabled || !_device.IsConnected || _timer.Enabled) return;
+            _timer.Start();
+            _log.Append("Display powered on — capture resumed.");
+        }
+    }
+
     private void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
     {
         switch (e.Reason)
@@ -924,8 +948,73 @@ public sealed class TrayApp : ApplicationContext
     }
 
     // -------------------------------------------------------------------------
-    // Cleanup
+    // Display power notifications (WM_POWERBROADCAST / GUID_CONSOLE_DISPLAY_STATE)
     // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Receives WM_POWERBROADCAST messages for display-power transitions and forwards
+    /// them as state values (0=off, 1=on, 2=dimmed) to a callback on the UI thread.
+    /// Necessary because SystemEvents has no equivalent for monitor power events.
+    /// </summary>
+    private sealed class DisplayPowerNotifier : NativeWindow, IDisposable
+    {
+        private const int WM_POWERBROADCAST     = 0x0218;
+        private const int PBT_POWERSETTINGCHANGE = 0x8013;
+        private static readonly IntPtr HWND_MESSAGE = new(-3);
+
+        // GUID_CONSOLE_DISPLAY_STATE — fires when the user's session display turns on/off/dim.
+        private static readonly Guid ConsoleDisplayState =
+            new("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr RegisterPowerSettingNotification(
+            IntPtr hRecipient, ref Guid PowerSettingGuid, uint Flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct POWERBROADCAST_SETTING
+        {
+            public Guid PowerSetting;
+            public uint DataLength;
+            public byte Data;
+        }
+
+        private readonly Action<int> _onStateChange;
+        private IntPtr _registration;
+
+        public DisplayPowerNotifier(Action<int> onStateChange)
+        {
+            _onStateChange = onStateChange;
+            CreateHandle(new CreateParams { Parent = HWND_MESSAGE });
+            Guid guid = ConsoleDisplayState;
+            _registration = RegisterPowerSettingNotification(Handle, ref guid, 0);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_POWERBROADCAST
+                && (int)m.WParam == PBT_POWERSETTINGCHANGE
+                && m.LParam != IntPtr.Zero)
+            {
+                var setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(m.LParam);
+                if (setting.PowerSetting == ConsoleDisplayState)
+                    _onStateChange(setting.Data);
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (_registration != IntPtr.Zero)
+            {
+                UnregisterPowerSettingNotification(_registration);
+                _registration = IntPtr.Zero;
+            }
+            if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -933,6 +1022,7 @@ public sealed class TrayApp : ApplicationContext
         {
             Microsoft.Win32.SystemEvents.SessionSwitch    -= OnSessionSwitch;
             Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            _displayPower.Dispose();
             _cts.Cancel();
             _cts.Dispose();
             _timer.Dispose();
