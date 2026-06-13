@@ -29,6 +29,19 @@ public sealed class KatanaDevice : IDisposable
 
     public KatanaDevice(Action<string> log) => _log = log;
 
+    /// <summary>
+    /// True if the Katana V2X is still enumerable via WMI on the COM port we
+    /// opened. SerialPort.IsOpen does not reflect USB removal — it stays true
+    /// until an I/O operation actually fails, so we poll WMI to detect unplug.
+    /// </summary>
+    public bool IsDeviceStillPresent()
+    {
+        if (_port is null) return false;
+        string? current = FindComPort();
+        return current != null
+            && string.Equals(current, _port.PortName, StringComparison.OrdinalIgnoreCase);
+    }
+
     // -------------------------------------------------------------------------
     // Connection
     // -------------------------------------------------------------------------
@@ -54,9 +67,19 @@ public sealed class KatanaDevice : IDisposable
 
     public void Disconnect()
     {
-        _port?.Close();
-        _port?.Dispose();
+        // SerialPort.Close() can block for up to ~30 seconds when the underlying
+        // USB device has been removed (long-standing .NET issue). Drop our
+        // reference synchronously so IsConnected flips immediately, and let the
+        // OS clean up the stale handle on a background thread.
+        var stale = _port;
         _port = null;
+        if (stale is null) return;
+
+        Task.Run(() =>
+        {
+            try { stale.Close(); }   catch { }
+            try { stale.Dispose(); } catch { }
+        });
     }
 
     // -------------------------------------------------------------------------

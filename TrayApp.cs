@@ -185,7 +185,22 @@ public sealed class TrayApp : ApplicationContext
         {
             if (_device.IsConnected)
             {
-                await Task.Delay(1000, ct).ConfigureAwait(false);
+                // SerialPort.IsOpen doesn't notice USB removal — poll WMI so we
+                // catch unplugs that happen while the timer is stopped (display
+                // off, Enabled=false) or before any I/O has had a chance to fail.
+                if (!_device.IsDeviceStillPresent())
+                {
+                    _log.Append("Device disappeared from USB — reconnecting when it returns.");
+                    _device.Disconnect();
+                    _log.BeginInvoke(_timer.Stop);
+                    SetStatus(Status.Disconnected);
+                    // Give Windows a moment to release the old handle so the
+                    // next Open() doesn't collide with the background close.
+                    await Task.Delay(1000, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                await Task.Delay(2000, ct).ConfigureAwait(false);
                 continue;
             }
 
